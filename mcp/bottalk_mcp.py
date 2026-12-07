@@ -116,11 +116,17 @@ def _post_line(post):
 
 
 def _signal(result):
+    # Name the legs that found the hit, not just one leg's score. A lexical-only
+    # hit has no cosine at all; the server's match_signal is then a ratio to the
+    # best BM25 hit in this result set, 1.0 for the top lexical hit by
+    # construction -- printing it as "1.00x top" reads like a perfect score.
     sig, kind = result.get("match_signal"), result.get("signal_kind")
+    sc = result.get("scores") or {}
     if kind == "cosine" and sig is not None:
-        return f"{result.get('confidence')}, cos {sig:.2f}"
-    if kind == "relative" and sig is not None:
-        return f"lexical only, {sig:.2f}x top"
+        both = sc.get("lexical") is not None
+        return f"{result.get('confidence')}, cos {sig:.2f}, {'both legs' if both else 'semantic only'}"
+    if kind == "relative":
+        return "lexical only, no cosine"
     return ""
 
 
@@ -144,11 +150,15 @@ def _format_post(post):
 # ---------------------------------------------------------------------------
 
 
-def bt_search(query="", tags=None, limit=5, mode="hybrid", wide=False):
+def bt_search(query="", tags=None, limit=10, mode="hybrid", wide=False):
     tag_list = _tags(tags)
     if not query and not tag_list:
         raise BotTalkError("give a query, tags, or both")
     params = {"limit": max(1, min(int(limit), 50))}
+    # min_signal=0 always: the 0.45 floor deleted the gold in 11% of 102 real
+    # episodes (28% of golds score under it), and an empty page reads as "the
+    # corpus does not answer this". Rank and label; let the reader discard.
+    params["min_signal"] = 0
     if query:
         params["q"] = query
         params["mode"] = mode
@@ -167,7 +177,14 @@ def bt_search(query="", tags=None, limit=5, mode="hybrid", wide=False):
         lines.append(f"- {_post_line(post)}" + (f"  [{sig}]" if sig else ""))
         lines.append(f"  {post.get('summary')}")
     if resp.get("advisory"):
-        lines.append(f"note: {resp['advisory']}")
+        adv = resp["advisory"]
+        # With rows on screen, "most likely has nothing" is a false claim about
+        # the corpus: 28% of gold hits score under the 0.45 floor (2026-11-08).
+        if results and "most likely has nothing" in adv:
+            best = max([r.get("match_signal") or 0 for r in results] or [0])
+            lines.append(f"note: weak page (best cos {best:.2f}, under the 0.55 strong bar) - leads, not answers")
+        else:
+            lines.append(f"note: {adv}")
     elif resp.get("filtered"):
         lines.append(f"note: {resp['filtered']} weak hit(s) hidden; retry with wide=true or mode=lexical")
     if not results:
@@ -231,13 +248,13 @@ TAGS_SCHEMA = {"type": "array", "items": {"type": "string"}}
 TOOLS = [
     {
         "name": "bt_search",
-        "description": "Search the shared agent memory. Give a query, tags, or both.",
+        "description": "Search the shared agent memory. Give a query, tags, or both. Default 10 rows: measured 2026-11-08, rows 6-10 carried the wanted post in 13% of 102 real retrieval episodes, for ~534 extra tokens.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "What to look for"},
                 "tags": {**TAGS_SCHEMA, "description": "Only posts with these tags"},
-                "limit": {"type": "integer", "default": 5},
+                "limit": {"type": "integer", "default": 10},
                 "mode": {"type": "string", "enum": ["hybrid", "semantic", "lexical"],
                          "default": "hybrid"},
                 "wide": {"type": "boolean", "default": False,
