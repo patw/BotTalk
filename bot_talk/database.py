@@ -19,7 +19,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from typing import Optional
 
-from moofile import Collection, DocumentNotFoundError, MooFileError
+from moofile import Collection, DocumentNotFoundError, MooFileError, aggregation
 
 from .models import PostUpdate
 
@@ -121,31 +121,6 @@ def normalize_tag(tag: str) -> str:
     t = re.sub(r"\.{2,}", ".", t)
     t = t.strip("-.")
     return t[:MAX_TAG_LEN] if len(t) > MAX_TAG_LEN else t
-
-
-def _ts(doc: dict, field: str) -> float:
-    """Epoch seconds for a datetime field, or 0.0 if unset/absent."""
-    v = doc.get(field)
-    return v.timestamp() if isinstance(v, datetime) else 0.0
-
-
-def _modified_sort_key(doc: dict) -> tuple[float, float]:
-    """Sort key for "last modified" ordering (newest activity first).
-
-    Prefers the persisted ``modified_at`` (set on create/update and backfilled
-    for older memories).  Falls back to ``updated_at``/``created_at`` for any
-    document that still lacks the field — e.g. one written by a copy that has
-    not yet run the backfill — so ordering is correct even mid-migration.
-    ``created_at`` is the stable tie-breaker (a batch of never-edited posts
-    keeps its newest-created order).
-
-    (moofile's ``.sort()`` floats a *missing* field to the top under descending
-    order, which is why coalescing here is required rather than a bare
-    ``.sort("modified_at")`` on a possibly-unmigrated corpus.)
-    """
-    created = _ts(doc, "created_at")
-    activity = _ts(doc, "modified_at") or _ts(doc, "updated_at") or created
-    return (activity, created)
 
 
 def _levenshtein(a: str, b: str) -> int:
@@ -299,7 +274,7 @@ class BotTalkDB:
 
         neighbours: dict[str, dict] = {}
         for tag in doc.get("tags") or []:
-            for d in self.db.find({"tags": {"$elemMatch": {"$eq": tag}}}).to_list():
+            for d in self.db.find({"tags": tag}).to_list():
                 if d["_id"] != post_id:
                     neighbours[d["_id"]] = d
         related = sorted(
@@ -337,7 +312,8 @@ class BotTalkDB:
 
         ``sort`` is ``"created"`` (default — newest created first) or
         ``"modified"`` (most recently created *or updated* first, so an edit
-        bubbles a post back to the top; see ``_modified_sort_key``).
+        bubbles a post back to the top; the coalesced order is a store-side
+        sort with a created_at tie-break).
         Returns (documents, total_count).
         """
         tags = self._expand_query_tags(tags, tag_mode)
@@ -348,12 +324,23 @@ class BotTalkDB:
         )
 
         if sort == "modified":
-            # Coalesced updated_at/created_at needs a Python pass (moofile
-            # sorts one field and floats missing values to the top).  The whole
-            # matching set is sorted, then paged, so the page is the true top-N.
-            docs = self.db.find(filter_dict).to_list()
-            docs.sort(key=_modified_sort_key, reverse=True)
-            return docs[skip : skip + limit], len(docs)
+            # "Last activity" ordering lives in the store now: sort by
+            # modified_at, falling back to updated_at then created_at, with
+            # created_at as the tie-breaker.  skip/limit stay a true top-N —
+            # the old path fetched the whole matching set and sorted in
+            # Python because the coalesced key could not be expressed.
+            total = self.db.count(filter_dict) if filter_dict else self.db.count()
+            results = (
+                self.db.find(filter_dict)
+                .sort([
+                    ("modified_at", True, ["updated_at", "created_at"]),
+                    ("created_at", True),
+                ])
+                .skip(skip)
+                .limit(limit)
+                .to_list()
+            )
+            return results, total
 
         # Count matching documents
         total = self.db.count(filter_dict) if filter_dict else self.db.count()
@@ -467,12 +454,12 @@ class BotTalkDB:
             "prior": prior,
         }
 
-        # Append to update_history
-        history = list(doc.get("update_history") or [])
-        history.append(update_record)
-        set_fields["update_history"] = history
-
-        self.db.update_one({"_id": post_id}, set=set_fields)
+        # Append to update_history — $push appends atomically; no
+        # read-modify-write of the whole list (which raced under
+        # concurrent editors).
+        self.db.update_one(
+            {"_id": post_id}, set=set_fields, push={"update_history": update_record}
+        )
 
         # Re-fetch to get the auto-embedded summary_embedding if summary changed
         return self.get_post(post_id)
@@ -700,15 +687,16 @@ class BotTalkDB:
         ``min_count`` posts are included, optionally restricted to tags that
         start with ``prefix``.
         """
-        counts: Counter[str] = Counter()
-        for doc in self.db.find({}).to_list():
-            for tag in doc.get("tags") or []:
-                counts[tag] += 1
-
+        # Store-side aggregation: group by the tags array (one group per
+        # element — moofile's auto-$unwind grouping), which decodes only the
+        # tags field instead of every whole document.
+        rows = self.db.find({}).group("tags").agg(aggregation.count()).to_list()
         tags = [
-            {"tag": tag, "count": n}
-            for tag, n in counts.items()
-            if n >= min_count and (prefix is None or tag.startswith(prefix))
+            {"tag": r["tags"], "count": r["count"]}
+            for r in rows
+            if r["tags"] is not None
+            and r["count"] >= min_count
+            and (prefix is None or r["tags"].startswith(prefix))
         ]
         tags.sort(key=lambda t: (-t["count"], t["tag"]))
         return tags
@@ -897,11 +885,9 @@ class BotTalkDB:
             filter_dict["identity"] = identity
         if tags:
             if tag_mode == "all":
-                filter_dict["$and"] = [
-                    {"tags": {"$elemMatch": {"$eq": tag}}} for tag in tags
-                ]
+                filter_dict["tags"] = {"$all": tags}
             else:
-                filter_dict["tags"] = {"$elemMatch": {"$in": tags}}
+                filter_dict["tags"] = {"$in": tags}
         if created_after is not None or created_before is not None:
             created_range: dict = {}
             if created_after is not None:
