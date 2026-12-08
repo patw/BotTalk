@@ -21,6 +21,7 @@ PORT="${BOTTALK_PORT:-8000}"
 
 echo "Starting BotTalk on $HOST:$PORT"
 
-# Run from the project venv (Python 3.14). moofile comes from PyPI (>= 1.3.0);
+# Run from the project venv (Python 3.14), built from requirements.txt — which
+# pins moofile (1.5.0: array grouping, sort fallbacks, upsert).
 # voyage-4-nano auto-embedding via the v4nano-embed crate (ONNX).
 exec "$SCRIPT_DIR/.venv/bin/python" main.py

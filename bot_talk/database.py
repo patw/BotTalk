@@ -766,13 +766,26 @@ class BotTalkDB:
         distance alone can pair unrelated tags like 'rrf'/'rrd'), and the
         single-use (long-tail) tags.
         """
-        docs = self.db.find({}).to_list()
+        # One grouped query instead of decoding every post to count its tags:
+        # group("tags") yields a row per tag *element* (array grouping), and
+        # collect("title") is the $push of the titles that carry it, so only
+        # tags + titles leave the store — not 2700 post bodies.
+        rows = (
+            self.db.find({})
+            .group("tags")
+            .agg(aggregation.count(), aggregation.collect("title"))
+            .to_list()
+        )
         counts: Counter[str] = Counter()
         tag_posts: dict[str, list[str]] = defaultdict(list)
-        for d in docs:
-            for t in d.get("tags") or []:
-                counts[t] += 1
-                tag_posts[t].append(str(d.get("title", ""))[:70])
+        for r in rows:
+            tag = r.get("tags")
+            # Only real tag strings: the null group (posts with no tags) has
+            # no titles to offer and never counted before either.
+            if not isinstance(tag, str):
+                continue
+            counts[tag] += r["count"]
+            tag_posts[tag] = [str(t)[:70] if t is not None else "" for t in r["collect_title"]]
 
         tags_sorted = sorted(counts)
 

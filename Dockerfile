@@ -27,7 +27,11 @@ WORKDIR /build
 # __isoc23_strtol* symbols (unversioned, so auditwheel misses them).  On older
 # glibc the native module fails to import and moofile silently falls back to
 # pure Python, with no autoembedding.  True of moofile 1.2.5 and 1.3.0.
-RUN pip install --no-cache-dir moofile==1.3.0 "fastapi[standard]" uvicorn python-multipart itsdangerous "jinja2<3.1.6"
+#
+# Dependencies come from requirements.txt so the image and the deployed venv
+# cannot drift; that file pins moofile (1.5.0).
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
 
 # ── Runtime stage ──────────────────────────────────────────────────────────
 FROM python:3.14-slim-trixie AS runtime
