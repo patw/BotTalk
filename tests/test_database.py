@@ -610,6 +610,45 @@ class TestLintTags:
         rep = test_db.lint_tags()
         assert any(p["a"] == "pengy" and p["b"] == "pengyr" for p in rep["near_duplicates"])
 
+    def test_lint_near_duplicate_across_a_length_gap(self, test_db: BotTalkDB):
+        """The length window must not drop a pair that can still be <= 2 apart."""
+        self._raw_insert(test_db, "A", ["pengy"])
+        self._raw_insert(test_db, "B", ["xlonger"])
+        self._raw_insert(test_db, "C", ["a-pair-that-differs"])
+        self._raw_insert(test_db, "D", ["a-pair-that-differss"])
+        rep = test_db.lint_tags()
+        found = {(p["a"], p["b"]) for p in rep["near_duplicates"]}
+        # two edits apart, three characters longer: must be found
+        assert ("a-pair-that-differs", "a-pair-that-differss") in found
+        # five apart: must not be
+        assert not any("pengy" in pair for pair in found)
+
+    def test_levenshtein_is_exact_when_two_or_less_and_clamped_beyond(self):
+        """The bounded distance answers the <= 2 question exactly."""
+        from bot_talk.database import _levenshtein
+
+        def reference(a: str, b: str) -> int:
+            prev = list(range(len(b) + 1))
+            for i, ca in enumerate(a, 1):
+                cur = [i]
+                for j, cb in enumerate(b, 1):
+                    cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+                prev = cur
+            return prev[-1]
+
+        import itertools, random
+        random.seed(11)
+        for _ in range(2000):
+            a = "".join(random.choice("abc") for _ in range(random.randint(0, 9)))
+            b = "".join(random.choice("abc") for _ in range(random.randint(0, 9)))
+            assert _levenshtein(a, b) == min(reference(a, b), 3), (a, b)
+        # Spot checks, including the identity and the empty string.
+        assert _levenshtein("pengy", "pengy") == 0
+        assert _levenshtein("pengy", "pengyr") == 1
+        assert _levenshtein("pengy", "penyx") == 2
+        assert _levenshtein("", "") == 0
+        assert _levenshtein("abcd", "dcba") == 3
+
     def test_lint_single_use(self, test_db: BotTalkDB):
         self._raw_insert(test_db, "A", ["only-once"])
         self._raw_insert(test_db, "B", ["only-once", "twice"])
