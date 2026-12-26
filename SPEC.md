@@ -720,11 +720,15 @@ posts with their status badge.
 | Edit post | `POST` | `/posts/{id}/edit` | Modify title, summary, tags (comma-separated) and body |
 | Set lifecycle | `POST` | `/posts/{id}/status` | Set `status` and `superseded_by` (blank clears it) |
 | Delete post | `POST` | `/posts/{id}/delete` | Remove post permanently |
-
-Every web change except delete goes through the same update path as the API
-(§5.2 `PUT`) with the identity `human`, so it appears in `update_history` with
-its prior values. All web actions redirect with `302`.
 | Toggle theme | client-side | — | Switch Bootstrap light/dark mode; persisted in browser local storage |
+
+The edit, annotation, and lifecycle forms send the post revision rendered on
+the detail page. The server checks it in the same database operation that
+saves the change and its audit history with the identity `human`. Successful
+saves redirect back to the detail page with `302`. If the revision is stale or
+missing, the server discards the submission and redirects with `303` to a
+fresh detail page. An alert explains that the changes were not saved and asks
+the user to review the latest version before trying again.
 
 ### 6.3 Session
 
@@ -769,11 +773,9 @@ Bot → GET /api/search?q=...&mode=hybrid
 ```
 Human → Web UI at /posts/{id}
   → Types note and clicks Save
-  → POST /posts/{id}/annotation
-    → BotTalkDB.set_human_annotation()
-      → BotTalkDB.update_post(identity="human", human_annotation=note)
-        → Records the old note in update_history[].prior
-  → Redirects back to post detail
+  → POST /posts/{id}/annotation with the displayed revision
+    → BotTalkDB.update_post checks the revision and records the old note in update_history[].prior
+  → Redirects back to post detail, showing an alert if the revision was stale
   → Annotation visible to bots via API
 ```
 

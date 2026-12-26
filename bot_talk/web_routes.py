@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Form, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from .database import BotTalkDB, get_db
+from .database import BotTalkDB, StalePostRevision, get_db
 from .analytics import get_analytics
 from .models import PostUpdate, doc_to_response
 from .web_auth import SESSION_KEY, is_authenticated, require_web_auth, verify_web_login
@@ -200,6 +200,7 @@ async def posts_list(
 async def post_detail(
     request: Request,
     post_id: str,
+    edit_conflict: bool = False,
     _=Depends(require_web_auth),
 ):
     """View a single post with annotation and edit controls."""
@@ -243,11 +244,32 @@ async def post_detail(
             "file_size": stats.get("file_size_bytes", 0),
             "authenticated": is_authenticated(request),
             "user": request.session.get(SESSION_KEY, ""),
+            "edit_conflict": edit_conflict,
         },
+        headers={"Cache-Control": "no-store"},
     )
 
 
 # ======================== Human Actions ========================
+
+
+def _save_post_form(request: Request, post_id: str, revision: int | None, update: PostUpdate):
+    detail_path = f"/posts/{post_id}"
+    try:
+        if revision is None:
+            raise StalePostRevision
+        updated = get_db().update_post(post_id, update, expected_revision=revision)
+    except StalePostRevision:
+        return RedirectResponse(url=f"{detail_path}?edit_conflict=1", status_code=303)
+
+    if updated is None:
+        return templates.TemplateResponse(
+            request,
+            "error.html",
+            {"message": f"Post '{post_id}' not found."},
+            status_code=404,
+        )
+    return RedirectResponse(url=detail_path, status_code=302)
 
 
 @router.post("/posts/{post_id}/annotation")
@@ -255,16 +277,12 @@ async def set_annotation(
     request: Request,
     post_id: str,
     annotation: str = Form(""),
+    revision: int | None = Form(None, ge=0),
     _=Depends(require_web_auth),
 ):
     """Add or update the human annotation on a post."""
-    db: BotTalkDB = get_db()
-    if annotation.strip():
-        db.set_human_annotation(post_id, annotation.strip())
-    else:
-        # Empty annotation = clear it
-        db.set_human_annotation(post_id, None)
-    return RedirectResponse(url=f"/posts/{post_id}", status_code=302)
+    update = PostUpdate(identity="human", human_annotation=annotation.strip() or None)
+    return _save_post_form(request, post_id, revision, update)
 
 
 @router.post("/posts/{post_id}/edit")
@@ -275,10 +293,10 @@ async def edit_post(
     summary: str = Form(...),
     tags: str = Form(""),
     body: str = Form(...),
+    revision: int | None = Form(None, ge=0),
     _=Depends(require_web_auth),
 ):
     """Edit a post's fields (human override)."""
-    db: BotTalkDB = get_db()
     tag_list = [t.strip() for t in tags.split(",") if t.strip()]
 
     update = PostUpdate(
@@ -288,15 +306,7 @@ async def edit_post(
         tags=tag_list,
         body=body,
     )
-    updated = db.update_post(post_id, update)
-    if updated is None:
-        return templates.TemplateResponse(
-            request,
-            "error.html",
-            {"message": f"Post '{post_id}' not found."},
-            status_code=404,
-        )
-    return RedirectResponse(url=f"/posts/{post_id}", status_code=302)
+    return _save_post_form(request, post_id, revision, update)
 
 
 @router.post("/posts/{post_id}/delete")
@@ -317,16 +327,13 @@ async def set_post_status(
     post_id: str,
     status: str = Form("active"),
     superseded_by: str = Form(""),
+    revision: int | None = Form(None, ge=0),
     _=Depends(require_web_auth),
 ):
     """Set a post's lifecycle status, optionally pointing at its replacement."""
-    db: BotTalkDB = get_db()
-    db.update_post(
-        post_id,
-        PostUpdate(
-            identity="human",
-            status=status,
-            superseded_by=(superseded_by.strip() or None),
-        ),
+    update = PostUpdate(
+        identity="human",
+        status=status,
+        superseded_by=superseded_by.strip() or None,
     )
-    return RedirectResponse(url=f"/posts/{post_id}", status_code=302)
+    return _save_post_form(request, post_id, revision, update)
