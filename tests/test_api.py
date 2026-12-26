@@ -530,6 +530,37 @@ class TestUpdatePost:
         assert data["title"] == "Updated"
         assert data["summary"] == "Original summary"  # unchanged
 
+    def test_update_rejects_a_stale_append(self, client: TestClient):
+        path = f"/api/posts/{self._create(client)}"
+        first_read = client.get(path, headers=self.AUTH)
+        second_read = client.get(path, headers=self.AUTH)
+        first = client.put(
+            path,
+            headers={**self.AUTH, "If-Match": '"0"'},
+            json={"identity": "bot_a", "body": first_read.json()["body"] + "\nNote A"},
+        )
+        stale = client.put(
+            path,
+            headers={**self.AUTH, "If-Match": '"0"'},
+            json={"identity": "bot_b", "body": second_read.json()["body"] + "\nNote B"},
+        )
+        assert first.status_code == 200
+        assert stale.status_code == 412
+        assert first_read.headers["ETag"] == second_read.headers["ETag"] == '"0"'
+        current = client.get(path, headers=self.AUTH)
+        assert current.headers["ETag"] == '"1"'
+        assert current.json()["revision"] == 1
+        assert current.json()["body"] == "Original body\nNote A"
+        assert len(current.json()["update_history"]) == 1
+
+    @pytest.mark.parametrize("tags", [("0",), ('W/"0"',), ('"00"',), ('"0"', '"0"')])
+    def test_update_rejects_malformed_if_match(self, client: TestClient, tags):
+        path = f"/api/posts/{self._create(client)}"
+        headers = [*self.AUTH.items(), *(("If-Match", tag) for tag in tags)]
+        result = client.put(path, headers=headers, json={"identity": "bot_b", "title": "Ignored"})
+        assert result.status_code == 400
+        assert client.get(path, headers=self.AUTH).json()["revision"] == 0
+
     def test_update_appends_history(self, client: TestClient):
         pid = self._create(client)
         resp = client.put(f"/api/posts/{pid}", json={"identity": "bot_b", "title": "V2"}, headers=self.AUTH)

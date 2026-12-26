@@ -8,8 +8,8 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from bot_talk.database import BotTalkDB
-from bot_talk.models import PostUpdate
+from bot_talk.database import BotTalkDB, StalePostRevision
+from bot_talk.models import PostUpdate, doc_to_response
 
 from conftest import SAMPLE_POSTS
 
@@ -706,9 +706,47 @@ class TestUpdatePost:
         assert updated["update_history"][0]["identity"] == "bot_b"
         assert updated["update_history"][1]["identity"] == "bot_c"
 
+    def test_first_conditional_edit_of_a_legacy_post(self, test_db: BotTalkDB):
+        doc = test_db.create_post("Original", "Summary", [], "Body", "author")
+        post_id = doc["_id"]
+        test_db.db.update_one({"_id": post_id}, unset=["revision"])
+        legacy = test_db.get_post(post_id)
+        assert "revision" not in legacy
+        assert doc_to_response(legacy).revision == 0
+
+        unchanged = test_db.update_post(
+            post_id, PostUpdate(identity="editor", body="Body"), expected_revision=0
+        )
+        assert unchanged == legacy
+        edited = test_db.update_post(
+            post_id, PostUpdate(identity="editor", body="New body"), expected_revision=0
+        )
+        assert edited["body"] == "New body"
+        assert edited["revision"] == 1
+        assert edited["update_history"][0]["prior"]["body"] == "Body"
+
     def test_update_nonexistent(self, test_db: BotTalkDB):
         updated = test_db.update_post("bad_id", PostUpdate(identity="bot", title="X"))
         assert updated is None
+
+    def test_conditional_edit_rechecks_revision_at_the_write(self, test_db: BotTalkDB, monkeypatch):
+        post_id = self._create(test_db)
+        post_changes = test_db._post_changes
+
+        def changes_after_other_editor_commits(doc, update):
+            monkeypatch.setattr(test_db, "_post_changes", post_changes)
+            test_db.update_post(post_id, PostUpdate(identity="winner", body="Winner"))
+            return post_changes(doc, update)
+
+        monkeypatch.setattr(test_db, "_post_changes", changes_after_other_editor_commits)
+        with pytest.raises(StalePostRevision):
+            test_db.update_post(
+                post_id, PostUpdate(identity="stale", body="Stale"), expected_revision=0
+            )
+        current = test_db.get_post(post_id)
+        assert current["body"] == "Winner"
+        assert current["revision"] == 1
+        assert [edit["identity"] for edit in current["update_history"]] == ["winner"]
 
     def test_update_no_changes_returns_same(self, test_db: BotTalkDB):
         pid = self._create(test_db)

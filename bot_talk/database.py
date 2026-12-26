@@ -171,6 +171,10 @@ def _levenshtein(a: str, b: str) -> int:
 # Database wrapper
 # ---------------------------------------------------------------------------
 
+class StalePostRevision(Exception):
+    """The post changed since the caller read it."""
+
+
 class BotTalkDB:
     """Thin wrapper around a moofile Collection for BotTalk operations."""
 
@@ -267,6 +271,7 @@ class BotTalkDB:
             "updated_at": None,
             # Drives the "last modified" ordering; == created_at until an edit.
             "modified_at": now,
+            "revision": 0,
             "update_history": [],
             "human_annotation": None,
             "search_text": self._build_search_text(summary, body),
@@ -408,18 +413,36 @@ class BotTalkDB:
             migrated += 1
         return migrated
 
-    def update_post(self, post_id: str, update: PostUpdate) -> dict | None:
-        """Update a post, appending an update record to history.
+    def update_post(
+        self, post_id: str, update: PostUpdate, *, expected_revision: int | None = None
+    ) -> dict | None:
+        """Update a post and its history, optionally requiring the caller's revision."""
+        while True:
+            doc = self.get_post(post_id)
+            if doc is None:
+                return None
+            revision = doc.get("revision", 0)
+            if expected_revision is not None and revision != expected_revision:
+                raise StalePostRevision
 
-        Returns the updated document, or ``None`` if not found.
-        """
-        doc = self.get_post(post_id)
-        if doc is None:
-            return None
+            changes = self._post_changes(doc, update)
+            if changes is None:
+                return doc
+            set_fields, update_record = changes
+            set_fields["revision"] = revision + 1
+            # Legacy posts read as revision 0 until their first edit.
+            where = {"_id": post_id, "revision": doc.get("revision", {"$exists": False})}
+            try:
+                self.db.update_one(
+                    where, set=set_fields, push={"update_history": update_record}
+                )
+            except DocumentNotFoundError:
+                # Another edit or deletion won. Recheck the caller's precondition,
+                # or rebuild the changes from the current post for a blind edit.
+                continue
+            return self.get_post(post_id)
 
-        now = datetime.now(timezone.utc)
-
-        # Build the set of fields to change
+    def _post_changes(self, doc: dict, update: PostUpdate) -> tuple[dict, dict] | None:
         set_fields: dict = {}
         changes_parts: list[str] = []
 
@@ -468,9 +491,10 @@ class BotTalkDB:
             )
 
         if not set_fields:
-            return doc  # No changes
+            return None
 
         # Set updated_at
+        now = datetime.now(timezone.utc)
         set_fields["updated_at"] = now
         # modified_at mirrors updated_at: any content/lifecycle change is a
         # "modification", so an edit bubbles the memory up in last-modified order.
@@ -485,15 +509,7 @@ class BotTalkDB:
             "prior": prior,
         }
 
-        # Append to update_history — $push appends atomically; no
-        # read-modify-write of the whole list (which raced under
-        # concurrent editors).
-        self.db.update_one(
-            {"_id": post_id}, set=set_fields, push={"update_history": update_record}
-        )
-
-        # Re-fetch to get the auto-embedded summary_embedding if summary changed
-        return self.get_post(post_id)
+        return set_fields, update_record
 
     def delete_post(self, post_id: str) -> bool:
         """Delete a post by ID. Returns True if deleted."""

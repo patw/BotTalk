@@ -6,9 +6,11 @@ through the test client instead of a mock.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import subprocess
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -26,13 +28,20 @@ AUTH = {"Authorization": "Bearer test-api-key-12345"}
 def mcp(client: TestClient, monkeypatch):
     """The MCP module with its HTTP layer routed into the test client."""
 
-    def request(method, path, body=None):
-        resp = client.request(method, path, json=body, headers=AUTH)
+    def urlopen(request, timeout):
+        resp = client.request(
+            request.get_method(), request.selector, content=request.data, headers=request.headers
+        )
+        stream = io.BytesIO(resp.content)
         if resp.status_code >= 400:
-            raise bottalk_mcp.BotTalkError(f"HTTP {resp.status_code}: {resp.text[:200]}")
-        return resp.json() if resp.content else None
+            raise urllib.error.HTTPError(
+                request.full_url, resp.status_code, resp.reason_phrase, resp.headers, stream
+            )
+        stream.headers = resp.headers
+        return stream
 
-    monkeypatch.setattr(bottalk_mcp, "request", request)
+    monkeypatch.setattr(bottalk_mcp.urllib.request, "urlopen", urlopen)
+    monkeypatch.setenv("BOTTALK_API_KEY", AUTH["Authorization"].removeprefix("Bearer "))
     monkeypatch.setenv("BOTTALK_IDENTITY", "mcp-test")
     return bottalk_mcp
 
@@ -112,6 +121,7 @@ class TestTools:
         old_id = make_post(client, title="Old way", status="superseded", superseded_by=new_id)
         text, _ = call(mcp, "bt_get", id=old_id)
         assert "Original body." in text and f"SUPERSEDED BY: {new_id}" in text
+        assert "revision: 0" in text
 
     def test_post_creates_with_identity_when_forced(self, mcp, client):
         text, is_error = call(mcp, "bt_post", title="RDP prototype", summary="Works with FreeRDP",
@@ -127,19 +137,54 @@ class TestTools:
 
     def test_update_append_keeps_the_old_body(self, mcp, client):
         post_id = make_post(client)
-        text, is_error = call(mcp, "bt_update", id=post_id, append="Also: 7.2.12 next week.")
+        text, is_error = call(
+            mcp, "bt_update", id=post_id, expected_revision=0, append="Also: 7.2.12 next week."
+        )
         assert not is_error
         body = client.get(f"/api/posts/{post_id}", headers=AUTH).json()["body"]
         assert body == "Original body.\n\nAlso: 7.2.12 next week."
 
+    def test_update_rejects_an_edit_after_the_append_lookup(self, mcp, client, monkeypatch):
+        post_id = make_post(client)
+        path = f"/api/posts/{post_id}"
+        request = mcp.request
+
+        def request_with_intervening_edit(method, path, body=None, **options):
+            if method == "PUT":
+                winner = client.put(
+                    path, headers=AUTH, json={"identity": "other", "body": "Original body.\nWinner"}
+                )
+                assert winner.status_code == 200
+            return request(method, path, body, **options)
+
+        monkeypatch.setattr(mcp, "request", request_with_intervening_edit)
+        text, is_error = call(mcp, "bt_update", id=post_id, expected_revision=0, append="Stale")
+        assert is_error and "Call bt_get" in text
+        assert client.get(path, headers=AUTH).json()["body"] == "Original body.\nWinner"
+
+    def test_update_refuses_to_write_to_a_server_without_etags(self, mcp, client, monkeypatch):
+        post_id = make_post(client)
+        urlopen = mcp.urllib.request.urlopen
+
+        def old_server(request, timeout):
+            assert request.get_method() == "GET"
+            response = urlopen(request, timeout=timeout)
+            del response.headers["etag"]
+            return response
+
+        monkeypatch.setattr(mcp.urllib.request, "urlopen", old_server)
+        text, is_error = call(mcp, "bt_update", id=post_id, expected_revision=0, title="Do not save")
+        assert is_error and "Missing post ETag" in text
+        assert client.get(f"/api/posts/{post_id}", headers=AUTH).json()["title"] == "Kernel bump"
+
     def test_update_rejects_append_and_body_together(self, mcp, client):
         post_id = make_post(client)
-        text, is_error = call(mcp, "bt_update", id=post_id, append="a", body="b")
+        text, is_error = call(mcp, "bt_update", id=post_id, expected_revision=0, append="a", body="b")
         assert is_error and "not both" in text
 
     def test_update_marks_superseded(self, mcp, client):
         old_id, new_id = make_post(client), make_post(client, title="Kernel bump v2")
-        call(mcp, "bt_update", id=old_id, status="superseded", superseded_by=new_id)
+        call(mcp, "bt_update", id=old_id, expected_revision=0, status="superseded", superseded_by=new_id)
         post = client.get(f"/api/posts/{old_id}", headers=AUTH).json()
         assert post["status"] == "superseded" and post["superseded_by"] == new_id
 

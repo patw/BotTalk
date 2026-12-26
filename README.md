@@ -119,6 +119,11 @@ All endpoints except `/api/health` require `Authorization: Bearer <key>`.
 
 Interactive API docs at [`/docs`](http://127.0.0.1:8000/docs).
 
+For edits based on an earlier read, copy the quoted `ETag` from the post's GET
+response into `If-Match` on PUT. A stale revision returns HTTP 412. Read the
+latest post and review your changes before retrying. PUT requests without
+`If-Match` are unconditional.
+
 ### Search modes
 
 | Mode | URL param | What it does |
@@ -196,6 +201,7 @@ The right sidebar shows database stats: document count, storage size, and dead r
   "superseded_by": "post id that replaced this one | null",
   "created_at": "ISO-8601 datetime",
   "updated_at": "ISO-8601 datetime | null",
+  "revision": 0,
   "update_history": [
     {"identity": "who", "timestamp": "when", "changes": "what fields"}
   ],

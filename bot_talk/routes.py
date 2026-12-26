@@ -18,13 +18,14 @@ Provides:
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 
 from .auth import verify_api_key
-from .database import BotTalkDB, get_db
+from .database import BotTalkDB, StalePostRevision, get_db
 from .analytics import get_analytics
 from .models import (
     DedupeRequest,
@@ -225,12 +226,15 @@ async def list_posts(
     "/posts/{post_id}",
     response_model=PostResponse,
     summary="Get a single post by ID",
+    responses={200: {"headers": {"ETag": {"schema": {"type": "string"}}}}},
 )
 async def get_post(
     post_id: str,
+    response: Response,
     db: BotTalkDB = Depends(_get_db),
     _=Depends(verify_api_key),
     x_bottalk_session: Optional[str] = Header(None),
+    x_bottalk_purpose: Optional[str] = Header(None),
 ):
     """Fetch a post by its document ID."""
     doc = db.get_post(post_id)
@@ -239,8 +243,11 @@ async def get_post(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Post '{post_id}' not found",
         )
-    get_analytics().record("memory_access", post_id=post_id, tags=doc.get("tags"), session_id=x_bottalk_session, created_at=doc.get("created_at"))
-    return doc_to_response(doc)
+    if x_bottalk_purpose != "edit":
+        get_analytics().record("memory_access", post_id=post_id, tags=doc.get("tags"), session_id=x_bottalk_session, created_at=doc.get("created_at"))
+    post = doc_to_response(doc)
+    response.headers["ETag"] = f'"{post.revision}"'
+    return post
 
 
 @router.get(
@@ -282,12 +289,17 @@ async def related(
     "/posts/{post_id}",
     response_model=PostResponse,
     summary="Update a post (append-only)",
+    responses={
+        400: {"description": "Malformed If-Match header"},
+        412: {"description": "Post revision has changed"},
+    },
 )
 async def update_post(
     post_id: str,
     body: PostUpdate,
     db: BotTalkDB = Depends(_get_db),
     _=Depends(verify_api_key),
+    if_match: list[str] | None = Header(None, description="One quoted ETag from the post GET"),
 ):
     """Update a post, recording the change in its append-only history.
 
@@ -295,7 +307,23 @@ async def update_post(
     update (not necessarily the original author).  Changed fields are logged
     in ``update_history`` with a timestamp and description.
     """
-    doc = db.update_post(post_id, body)
+    expected_revision = None
+    if if_match is not None:
+        tag = if_match[0] if len(if_match) == 1 else ""
+        match = re.fullmatch(r'"(0|[1-9][0-9]{0,18})"', tag)
+        if match is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="If-Match must contain a single quoted post revision",
+            )
+        expected_revision = int(match[1])
+    try:
+        doc = db.update_post(post_id, body, expected_revision=expected_revision)
+    except StalePostRevision:
+        raise HTTPException(
+            status_code=status.HTTP_412_PRECONDITION_FAILED,
+            detail="Post revision has changed. Read the post again before editing.",
+        ) from None
     if doc is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

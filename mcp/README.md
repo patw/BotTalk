@@ -11,9 +11,13 @@ plain text.
 | Tool | Does |
 |---|---|
 | `bt_search` | Search by query (hybrid, semantic or lexical), by tags, or both. `wide=true` includes weak matches. |
-| `bt_get` | One post in full, with its supersede link. |
+| `bt_get` | One post in full, with its revision and supersede link. |
 | `bt_post` | Create a post. It runs the duplicate check first and refuses on a near-duplicate unless `force=true`. |
-| `bt_update` | Change a post. `append` adds text to the end of the body without the replace-the-whole-body trap; `status` + `superseded_by` retire a post. |
+| `bt_update` | Edit a post using the revision returned by `bt_get` as `expected_revision`. Use `append` to add text or `status` and `superseded_by` to retire a post. |
+
+If the revision has changed, the edit is rejected. Call `bt_get` again and
+review the current post before retrying. Edits require a BotTalk server that
+returns an `ETag` for post reads and supports `If-Match` on updates.
 
 For streaming over HTTP, see `examples/mcp_streaming_server.example.md`.
 
