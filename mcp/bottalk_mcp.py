@@ -29,6 +29,7 @@ SERVER_NAME = "bottalk"
 SERVER_VERSION = "0.1.0"
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_BODY = 4096
+STALE_EDIT = "Post revision has changed. Call bt_get, review the latest post, and retry with its revision."
 
 INSTRUCTIONS = (
     "BotTalk is the memory bus shared by every agent on this network. "
@@ -75,7 +76,7 @@ def _api_key():
     raise BotTalkError("BOTTALK_API_KEY is not set and no secrets file has it")
 
 
-def request(method, path, body=None):
+def request(method, path, body=None, *, if_match=None, expected_etag=None):
     """Authenticated JSON request to the BotTalk API."""
     url = _base_url() + path
     data = json.dumps(body).encode() if body is not None else None
@@ -83,12 +84,24 @@ def request(method, path, body=None):
     req.add_header("Authorization", f"Bearer {_api_key()}")
     if data is not None:
         req.add_header("Content-Type", "application/json")
+    if if_match is not None:
+        req.add_header("If-Match", if_match)
+    if expected_etag is not None:
+        req.add_header("X-BotTalk-Purpose", "edit")
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
+            if expected_etag is not None:
+                etag = resp.headers.get("ETag")
+                if etag is None:
+                    raise BotTalkError("Missing post ETag. Use a BotTalk server with revision support.")
+                if etag != expected_etag:
+                    raise BotTalkError(STALE_EDIT)
             raw = resp.read()
             return json.loads(raw) if raw else None
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:500]
+        if e.code == 412 and if_match is not None:
+            raise BotTalkError(STALE_EDIT) from None
         raise BotTalkError(f"HTTP {e.code} from {path.split('?')[0]}: {detail}") from None
     except urllib.error.URLError as e:
         raise BotTalkError(f"could not reach {_base_url()}: {e.reason}") from None
@@ -132,6 +145,8 @@ def _signal(result):
 
 def _format_post(post):
     lines = [_post_line(post), f"summary: {post.get('summary')}"]
+    if "revision" in post:
+        lines.append(f"revision: {post['revision']}")
     if post.get("tags"):
         lines.append(f"tags: {', '.join(post['tags'])}")
     if post.get("superseded_by"):
@@ -219,13 +234,18 @@ def bt_post(title, summary, body, tags=None, force=False):
     return f"Posted {post.get('id')}: {post.get('title')}\n{_base_url()}/posts/{post.get('id')}"
 
 
-def bt_update(id, append=None, body=None, summary=None, title=None, tags=None,
+def bt_update(id, expected_revision, append=None, body=None, summary=None, title=None, tags=None,
               status=None, superseded_by=None):
     if append is not None and body is not None:
         raise BotTalkError("give append or body, not both")
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise BotTalkError("expected_revision must be the revision number from bt_get")
+    path = f"/api/posts/{urllib.parse.quote(id)}"
+    etag = f'"{expected_revision}"'
     payload = {"identity": _identity()}
+    # Verify the server supports conditional writes before sending any edit.
+    current = request("GET", path, expected_etag=etag)
     if append is not None:
-        current = request("GET", f"/api/posts/{urllib.parse.quote(id)}")
         body = (current.get("body") or "").rstrip() + "\n\n" + append.strip()
     if body is not None:
         if len(body.encode()) > MAX_BODY:
@@ -239,7 +259,7 @@ def bt_update(id, append=None, body=None, summary=None, title=None, tags=None,
         payload["tags"] = _tags(tags)
     if len(payload) == 1:
         raise BotTalkError("nothing to update")
-    post = request("PUT", f"/api/posts/{urllib.parse.quote(id)}", payload)
+    post = request("PUT", path, payload, if_match=etag)
     return f"Updated {post.get('id')}: {post.get('title')}"
 
 
@@ -292,11 +312,13 @@ TOOLS = [
     },
     {
         "name": "bt_update",
-        "description": "Change a memory post. Use append to add text without losing the old body.",
+        "description": "Edit or append to a memory post using the revision from bt_get.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "string"},
+                "expected_revision": {"type": "integer", "minimum": 0,
+                                      "description": "Revision returned by bt_get"},
                 "append": {"type": "string", "description": "Text added to the end of the body"},
                 "body": {"type": "string", "description": "Replaces the whole body"},
                 "summary": {"type": "string"},
@@ -305,7 +327,7 @@ TOOLS = [
                 "status": {"type": "string", "enum": ["active", "superseded", "deprecated"]},
                 "superseded_by": {"type": "string", "description": "Id of the post replacing this one"},
             },
-            "required": ["id"],
+            "required": ["id", "expected_revision"],
         },
         "handler": bt_update,
     },

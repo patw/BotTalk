@@ -89,6 +89,7 @@ class PostDocument(BaseModel):
         "else created_at. Drives 'last modified' ordering; explicit (backfilled) "
         "for posts created before the field existed.",
     )
+    revision: int = 0
     update_history: list[UpdateRecord] = Field(
         default_factory=list,
         description="Append-only log of all updates",
@@ -236,6 +237,7 @@ class PostResponse(BaseModel):
         description="Last activity: updated_at when edited, else created_at. "
         "Order by this for 'recently touched' listings.",
     )
+    revision: int = 0
     update_history: list[UpdateRecord] = []
     human_annotation: Optional[str] = None
 
@@ -462,6 +464,7 @@ def doc_to_response(doc: dict) -> PostResponse:
         "created_at": doc.get("created_at"),
         "updated_at": doc.get("updated_at"),
         "modified_at": doc.get("modified_at"),
+        "revision": doc.get("revision", 0),
         "update_history": [
             UpdateRecord(**r) for r in (doc.get("update_history") or [])
         ],

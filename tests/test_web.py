@@ -15,6 +15,7 @@ opened or compacted.
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -24,6 +25,7 @@ import bot_talk.web_auth as web_auth
 from bot_talk.analytics import close_analytics
 from bot_talk.database import BotTalkDB, close_db
 from bot_talk.main import create_app
+from bot_talk.models import PostUpdate
 
 WEB_USER = "admin"
 WEB_PASS = "test-web-pass"
@@ -171,6 +173,68 @@ def test_detail_tag_badges_are_tag_links(web_client):
     html = client.get(f"/posts/{ids['Moofile deep dive']}").text
     assert 'href="/?tags=moofile"' in html
     assert 'href="/?tags=storage"' in html
+
+
+@pytest.mark.parametrize(
+    ("action", "form_data", "new_fields"),
+    [
+        (
+            "edit",
+            {"title": "Original", "summary": "Summary", "body": "My edit"},
+            {"body": "My edit"},
+        ),
+        ("annotation", {"annotation": ""}, {"human_annotation": None}),
+        (
+            "status",
+            {"status": "superseded", "superseded_by": "replacement"},
+            {"status": "superseded", "superseded_by": "replacement"},
+        ),
+    ],
+)
+def test_stale_post_form_reloads_latest_revision(web_client, action, form_data, new_fields):
+    client, db = web_client
+    post_id = db.create_post("Original", "Summary", [], "Original body", "bot")["_id"]
+    path = f"/posts/{post_id}"
+    action_path = f"{path}/{action}"
+
+    original_page = client.get(path)
+    latest = db.update_post(
+        post_id, PostUpdate(identity="bot", body="New body", human_annotation="New note")
+    )
+    resp = client.post(action_path, data={**form_data, "revision": "0"})
+
+    assert resp.status_code == 200
+    assert resp.url.path == path
+    assert resp.history[0].status_code == 303
+    assert "Your changes were not saved" in resp.text
+    assert "New body" in resp.text
+    assert db.get_post(post_id) == latest
+
+    for page, revision in [(original_page, "0"), (resp, "1")]:
+        form = page.text.split(f'action="{action_path}">', 1)[1].split("</form>", 1)[0]
+        assert re.search(r'name="revision" value="(\d+)"', form).group(1) == revision
+
+    retry = client.post(
+        action_path, data={**form_data, "revision": "1"}, follow_redirects=False
+    )
+    assert retry.status_code == 302
+    saved = db.get_post(post_id)
+    assert saved["revision"] == 2
+    assert len(saved["update_history"]) == 2
+    assert all(saved.get(field) == value for field, value in new_fields.items())
+
+
+def test_post_form_without_revision_reloads_without_saving(web_client):
+    client, db = web_client
+    post = db.create_post("Original", "Summary", [], "Original body", "bot")
+    post_id = post["_id"]
+
+    resp = client.post(f"/posts/{post_id}/annotation", data={"annotation": "Old tab"})
+
+    assert resp.status_code == 200
+    assert resp.history[0].status_code == 303
+    assert "Your changes were not saved" in resp.text
+    assert db.get_post(post_id) == post
 
 
 def test_analytics_tags_are_tag_links(web_client):
